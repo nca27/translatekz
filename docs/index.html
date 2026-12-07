@@ -70,13 +70,12 @@ function renderList(){
   s.textContent=a.date+", "+a.text.split(/\s+/).length+" слов";
   b.append(t,s);b.addEventListener("click",()=>openArticle(i));items.append(b)})}
 
-function fill(p,text,g){
+function fill(p,text,g,lim){
  let last=0,m;RE.lastIndex=0;
  while((m=RE.exec(text))){
   if(m.index>last)p.append(text.slice(last,m.index));
-  const d=g[m[0].toLowerCase()];
-  if(d){const s=document.createElement("span");s.className="w";s.textContent=m[0];s.tabIndex=0;s.setAttribute("role","button");s._d=d;s._w=m[0];p.append(s)}
-  else p.append(m[0]);
+  const s=document.createElement("span");s.className="w";s.textContent=m[0];s.tabIndex=0;s.setAttribute("role","button");
+  s._d=g[m[0].toLowerCase()]||null;s._w=m[0];s._lim=lim;p.append(s);
   last=RE.lastIndex}
  if(last<text.length)p.append(text.slice(last))}
 
@@ -87,7 +86,7 @@ function openArticle(i){
  $("title").textContent=a.title||"";
  const meta=$("meta");meta.replaceChildren(a.date+" ");
  if(/^https:\/\//.test(a.url||"")){const l=document.createElement("a");l.href=a.url;l.target="_blank";l.rel="noopener";l.textContent="Оригинал";meta.append(l)}
- a.text.split("\n\n").forEach(t=>{const p=document.createElement("p");fill(p,t,a.g||{});box.insertBefore(p,pop)});
+ a.text.split("\n\n").forEach(t=>{const p=document.createElement("p");fill(p,t,a.g||{},a.lim);box.insertBefore(p,pop)});
  $("list").hidden=true;$("read").hidden=false;scrollTo(0,0)}
 
 $("back").addEventListener("click",()=>{hidePop();$("read").hidden=true;$("list").hidden=false;scrollTo(0,0)});
@@ -96,10 +95,13 @@ function hidePop(){pop.style.display="none";if(cur)cur.classList.remove("on");cu
 function showPop(s){
  if(cur)cur.classList.remove("on");cur=s;s.classList.add("on");
  const d=s._d;pop.replaceChildren();
- const b=document.createElement("b");b.textContent=d.l||s._w;
- const r=document.createElement("span");r.className="ru";r.textContent=d.r;
- pop.append(b,r);
- if(d.n){const n=document.createElement("small");n.textContent=d.n;pop.append(n)}
+ const b=document.createElement("b");b.textContent=(d&&d.l)||s._w;pop.append(b);
+ if(d){
+  const rs=Array.isArray(d.r)?d.r:[d.r];
+  const r=document.createElement("span");r.className="ru";r.textContent=rs[0];pop.append(r);
+  if(rs.length>1){const n=document.createElement("small");n.textContent="также: "+rs.slice(1).join("; ");pop.append(n)}
+ }else{
+  const n=document.createElement("small");n.textContent=s._lim?"Закончился лимит Gemini":"Нет перевода";pop.append(n)}
  pop.style.display="block";
  const a=box.getBoundingClientRect(),w=s.getBoundingClientRect();
  let left=w.left-a.left+w.width/2-pop.offsetWidth/2;
@@ -117,4 +119,3 @@ document.addEventListener("keydown",e=>{
 </script>
 </body>
 </html>
-
