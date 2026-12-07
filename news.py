@@ -3,12 +3,13 @@
 
 Что делает:
 1. Открывает казахскую версию Tengrinews и собирает ссылки на статьи.
-2. Берёт 3 новые статьи (не короткие, на казахском, которых ещё не было).
-3. Через Gemini готовит перевод каждого слова.
-4. Сохраняет результат в docs/news.json — его показывает страница docs/index.html.
+2. Из свежих статей выбирает 3 новые, ближе всего к нужной длине (по умолчанию ~150 слов).
+3. Через Gemini готовит для каждого слова перевод (1–3 значения).
+4. Если каких-то слов не хватает (например, кончился лимит), достраивает их при следующем запуске.
+5. Сохраняет результат в docs/news.json — его показывает страница docs/index.html.
 
 Запуск:  python news.py
-Нужен только секрет GEMINI_API_KEY (тот же, что у бота).
+Нужен только секрет GEMINI_API_KEY.
 """
 
 import json
@@ -25,12 +26,17 @@ from bs4 import BeautifulSoup
 
 BASE = os.getenv("NEWS_BASE", "https://kaz.tengrinews.kz/")
 LIST_PAGES = [BASE, urljoin(BASE, "news/")]
-PER_DAY = int(os.getenv("NEWS_PER_DAY", "3"))         # сколько новостей в день
-MIN_CHARS = int(os.getenv("MIN_CHARS", "900"))        # короче — пропускаем
-MAX_CHARS = int(os.getenv("MAX_CHARS", "8000"))       # длиннее — обрезаем по абзацу
-KEEP = int(os.getenv("KEEP_ARTICLES", "15"))          # сколько статей хранить на странице
-CHUNK = 4000                                          # размер куска текста для одного запроса
-MAX_CHECK = 30                                        # сколько ссылок проверять за один запуск
+PER_DAY = int(os.getenv("NEWS_PER_DAY", "3"))            # сколько новостей в день
+TARGET_WORDS = int(os.getenv("TARGET_WORDS", "150"))     # желаемая длина новости, слов
+MIN_WORDS = int(os.getenv("MIN_WORDS", "80"))            # короче — пропускаем
+MAX_WORDS = int(os.getenv("MAX_WORDS", "600"))           # длиннее — пропускаем
+MAX_CHARS = 8000                                         # защита от слишком длинных текстов
+KEEP = int(os.getenv("KEEP_ARTICLES", "15"))             # сколько статей хранить на странице
+CHUNK = 3000                                             # размер куска текста для одного запроса
+MAX_CHECK = 25                                           # сколько ссылок проверять за запуск
+FILL_BATCH = 150                                         # слов в одном запросе при достройке
+MAX_FILL_REQUESTS = 6                                    # запросов на достройку за один запуск
+MAX_FILL_TRIES = 3                                       # сколько раз пытаться достроить статью
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 if not GEMINI_API_KEY:
@@ -47,25 +53,33 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 
 PROMPT = """Ты помогаешь русскоязычному человеку читать новости на казахском языке.
-Ниже фрагмент новости. Для КАЖДОГО слова из фрагмента дай начальную (словарную) форму и перевод
-на русский: по смыслу в этом тексте, коротко (1–3 слова).
-Если слово стоит в форме с окончаниями, в поле "n" коротко поясни форму по-русски
-(например: «мн. число», «винительный падеж», «прошедшее время»). Если форма начальная — "n" пустое.
-Имена собственные, числа и слова, одинаковые с русскими, можно пропустить.
+Ниже фрагмент новости. Для КАЖДОГО слова из фрагмента дай начальную (словарную) форму
+и от 1 до 3 значений перевода на русский. Первое значение — то, которое подходит в этом тексте;
+остальные — другие частые значения слова (только если они действительно есть).
+Имена и названия — просто русская запись или оригинал. Числа не нужны.
 Каждое слово дай один раз; ключ — слово в нижнем регистре ровно в той форме, как оно в тексте.
 
 Ответь ТОЛЬКО JSON-объектом, без пояснений:
-{"слово": {"l": "начальная форма", "r": "перевод", "n": "пояснение"}}
+{"слово": {"l": "начальная форма", "r": ["значение 1", "значение 2"]}}
 
 Фрагмент:
 """
 
+FILL_PROMPT = """Переведи казахские слова из новости на русский. Для каждого слова дай начальную
+(словарную) форму и от 1 до 3 значений (первое — самое подходящее для новости).
+Имена и названия — просто русская запись или оригинал.
 
-# ---------- поиск и чтение статей ----------
+Ответь ТОЛЬКО JSON-объектом, без пояснений:
+{"слово": {"l": "начальная форма", "r": ["значение 1", "значение 2"]}}
 
+"""
+
+WORD_RE = re.compile(r"[^\W\d_]+(?:[-’'][^\W\d_]+)*")
 ID_RE = re.compile(r"-(\d{5,8})/?$")
 KZ_LETTERS = set("әғқңөұүһіӘҒҚҢӨҰҮҺІ")
 
+
+# ---------- поиск и чтение статей ----------
 
 def list_links():
     """Ссылки на статьи (адрес заканчивается номером), в порядке появления на странице."""
@@ -122,8 +136,7 @@ def looks_kazakh(text):
 def trim(text):
     if len(text) <= MAX_CHARS:
         return text
-    cut = text[:MAX_CHARS].rsplit("\n\n", 1)[0]
-    return cut if len(cut) > MIN_CHARS else text[:MAX_CHARS]
+    return text[:MAX_CHARS].rsplit("\n\n", 1)[0]
 
 
 def chunks(text):
@@ -138,10 +151,14 @@ def chunks(text):
     return parts
 
 
+def words_of(text):
+    return {w.lower() for w in WORD_RE.findall(text)}
+
+
 # ---------- Gemini ----------
 
 class QuotaError(Exception):
-    pass
+    """Лимит Gemini кончился или модели недоступны."""
 
 
 def ask_gemini(prompt):
@@ -168,18 +185,35 @@ def ask_gemini(prompt):
     raise QuotaError(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
 
 
-def glossary_for(chunk):
+def clean_entries(data):
+    """Приводит ответ Gemini к виду {слово: {"r": [значения], "l": начальная форма}}."""
+    out = {}
+    for word, d in data.items():
+        if not isinstance(d, dict):
+            continue
+        r = d.get("r")
+        if isinstance(r, str):
+            r = [r]
+        if not isinstance(r, list):
+            continue
+        r = [str(x).strip() for x in r if str(x).strip()][:3]
+        if not r:
+            continue
+        entry = {"r": r}
+        lemma = str(d.get("l", "")).strip()
+        if lemma and lemma.lower() != word.lower():
+            entry["l"] = lemma
+        out[word.lower()] = entry
+    return out
+
+
+def translate(prompt):
     for attempt in (1, 2):
         try:
-            raw = ask_gemini(PROMPT + chunk).strip()
+            raw = ask_gemini(prompt).strip()
             raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
             data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
-            out = {}
-            for word, d in data.items():
-                if isinstance(d, dict) and d.get("r"):
-                    out[word.lower()] = {k: str(v).strip() for k, v in d.items()
-                                         if k in ("l", "r", "n") and v}
-            return out
+            return clean_entries(data)
         except QuotaError:
             raise
         except Exception as e:
@@ -188,11 +222,42 @@ def glossary_for(chunk):
     return {}
 
 
+def fill_gaps(articles):
+    """Достраивает переводы слов, которых не хватает в сохранённых статьях."""
+    used = 0
+    for a in articles:
+        g = a.setdefault("g", {})
+        missing = sorted(words_of(a["text"]) - set(g))
+        if not missing:
+            a.pop("lim", None)
+            continue
+        if a.get("tries", 0) >= MAX_FILL_TRIES:
+            a.pop("lim", None)
+            continue
+        title = a.get("title", "")
+        print(f"Не хватает переводов ({len(missing)}): {title[:50]}")
+        try:
+            for i in range(0, len(missing), FILL_BATCH):
+                if used >= MAX_FILL_REQUESTS:
+                    return
+                used += 1
+                batch = ", ".join(missing[i:i + FILL_BATCH])
+                g.update(translate(FILL_PROMPT + f"Заголовок новости: {title}\n\nСлова:\n" + batch))
+                time.sleep(13)
+        except QuotaError:
+            a["lim"] = True
+            raise
+        a["tries"] = a.get("tries", 0) + 1
+        if not (words_of(a["text"]) - set(g)):
+            a.pop("lim", None)
+
+
 # ---------- основная часть ----------
 
 def main():
     seen = json.loads(SEEN.read_text(encoding="utf-8")) if SEEN.exists() else []
     old = json.loads(OUT.read_text(encoding="utf-8")) if OUT.exists() else {"articles": []}
+    articles = old.get("articles", [])
 
     links = list_links()
     print(f"Ссылок на статьи найдено: {len(links)}")
@@ -200,9 +265,10 @@ def main():
         sys.exit("ОШИБКА: не нашёл ни одной ссылки на статью. Скорее всего, сайт изменил "
                  "устройство страниц — пришлите этот лог Claude.")
 
-    new, checked = [], 0
+    # 1. Собираем подходящих кандидатов
+    cands, checked = [], 0
     for url in links:
-        if len(new) >= PER_DAY or checked >= MAX_CHECK:
+        if checked >= MAX_CHECK:
             break
         aid = article_id(url)
         if aid in seen:
@@ -213,36 +279,50 @@ def main():
         except Exception as e:
             print(f"Не открылась статья {url}: {e}")
             continue
-        if len(text) < MIN_CHARS:
-            print(f"Слишком короткая ({len(text)} зн.): {url}")
+        words = len(text.split())
+        if words < MIN_WORDS or words > MAX_WORDS:
+            print(f"Не подходит по длине ({words} слов): {url}")
             continue
         if not looks_kazakh(text):
             print(f"Не на казахском: {url}")
             continue
+        cands.append({"id": aid, "url": url, "title": title, "text": trim(text), "words": words})
+        time.sleep(0.5)
 
-        text = trim(text)
-        print(f"Беру: {title[:60]} ({len(text)} зн.)")
-        gloss = {}
+    # 2. Выбираем те, что ближе всего к нужной длине
+    cands.sort(key=lambda c: abs(c["words"] - TARGET_WORDS))
+    new, quota = [], False
+    for c in cands[:PER_DAY]:
+        print(f"Беру: {c['title'][:60]} ({c['words']} слов)")
+        art = {"id": c["id"], "url": c["url"], "title": c["title"],
+               "date": date.today().isoformat(), "text": c["text"], "g": {}}
         try:
-            for part in chunks(text):
-                gloss.update(glossary_for(part))
+            for part in chunks(c["text"]):
+                art["g"].update(translate(PROMPT + part))
                 time.sleep(13)  # бесплатный тариф Gemini ограничивает число запросов в минуту
         except QuotaError as e:
             print(f"Gemini сейчас недоступен или кончился лимит: {str(e)[:200]}")
-            print("Останавливаюсь, чтобы не тратить лимит. Запустите позже.")
+            art["lim"] = True
+            quota = True
+        new.append(art)
+        seen.append(c["id"])
+        if quota:
+            print("Останавливаюсь, чтобы не тратить лимит. Недостающее достроится при следующем запуске.")
             break
-        if not gloss:
-            print("Переводов нет — пропускаю, попробую в другой раз")
-            continue
-        new.append({"id": aid, "url": url, "title": title,
-                    "date": date.today().isoformat(), "text": text, "g": gloss})
-        seen.append(aid)
 
     if not new:
         print("Новых подходящих статей нет.")
-        return
+    articles = (new + articles)[:KEEP]
 
-    articles = (new + old.get("articles", []))[:KEEP]
+    # 3. Достраиваем недостающие переводы
+    if not quota:
+        try:
+            fill_gaps(articles)
+        except QuotaError as e:
+            print(f"Лимит Gemini при достройке: {str(e)[:200]}")
+
+    if not articles:
+        return
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(json.dumps({"updated": date.today().isoformat(), "articles": articles},
                               ensure_ascii=False), encoding="utf-8")
