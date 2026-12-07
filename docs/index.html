@@ -1,1 +1,120 @@
+<!DOCTYPE html>
+<html lang="kk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Оқу — читаем по-казахски</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Literata:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#eef2f4;--ink:#14222b;--mute:#5b6b75;--accent:#0e6e8c;--hl:#fde68a;--pop:#14222b;--popink:#f1f6f8;--popmute:#9fb3bd;--line:#d3dde2;--card:#fff;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f1a20;--ink:#e4ecef;--mute:#8da0aa;--accent:#5cc3e0;--hl:#5b4a12;--pop:#e4ecef;--popink:#14222b;--popmute:#4d606b;--line:#24343d;--card:#16252d}}
+*,*::before,*::after{box-sizing:inherit}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Literata",Georgia,serif}
+main{max-width:34rem;margin:0 auto;padding:1.5rem 1.25rem 4rem}
+h1{font-size:1.7rem;margin:0 0 .5rem}
+h2{font-size:1.6rem;line-height:1.25;margin:.5rem 0 1.25rem;font-weight:600}
+.hint,.src,.item small{font:.9rem/1.5 system-ui,sans-serif;color:var(--mute)}
+.hint{border-left:3px solid var(--accent);padding:.1rem 0 .1rem .75rem;margin:0 0 1.5rem}
+.item{display:block;width:100%;text-align:left;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:.9rem 1rem;margin:0 0 .75rem;font:inherit;cursor:pointer}
+.item b{display:block;font-size:1.05rem;line-height:1.35;margin-bottom:.25rem}
+.item:focus-visible,#back:focus-visible,.src a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#back{background:none;border:0;color:var(--accent);font:1rem system-ui,sans-serif;padding:.25rem 0;cursor:pointer}
+.src a{color:var(--accent)}
+article{position:relative;font-size:1.25rem;line-height:1.75}
+article p{margin:0 0 1.25rem}
+.w{cursor:pointer;border-bottom:1px dotted var(--line);border-radius:3px}
+.w:hover,.w:focus-visible{border-bottom-color:var(--accent);outline:none}
+.w.on{background:var(--hl);border-bottom-color:transparent}
+#pop{position:absolute;z-index:5;width:max-content;min-width:5rem;max-width:min(20rem,calc(100% - 1rem));background:var(--pop);color:var(--popink);padding:.7rem .9rem;border-radius:10px;font:1rem/1.4 system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.25);display:none}
+#pop b{display:block;font-size:1.1rem}
+#pop .ru{display:block;margin:.15rem 0}
+#pop small{color:var(--popmute);font-size:.85rem}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<section id="list">
+<h1>Оқу</h1>
+<p class="hint">Выберите новость. В тексте нажмите на любое слово с пунктирной чертой — появится перевод.</p>
+<div id="items">Загружаю…</div>
+</section>
+<section id="read" hidden>
+<button id="back" type="button">← К списку</button>
+<p class="src" id="meta"></p>
+<h2 id="title"></h2>
+<article id="text"><div id="pop" role="dialog" aria-live="polite"></div></article>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const box=$("text"),pop=$("pop");
+const RE=/[\p{L}\p{M}]+(?:[-’'][\p{L}\p{M}]+)*/gu;
+let data=null,cur=null;
+
+fetch("news.json",{cache:"no-store"}).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{data=d;renderList()}).catch(()=>{
+ $("items").textContent="Новостей пока нет. Запустите «Daily news» во вкладке Actions на GitHub и обновите страницу."});
+
+function renderList(){
+ const items=$("items");items.replaceChildren();
+ const list=data.articles||[];
+ if(!list.length){items.textContent="Новостей пока нет.";return}
+ list.forEach((a,i)=>{
+  const b=document.createElement("button");b.type="button";b.className="item";
+  const t=document.createElement("b");t.textContent=a.title||"Без заголовка";
+  const s=document.createElement("small");
+  s.textContent=a.date+", "+a.text.split(/\s+/).length+" слов";
+  b.append(t,s);b.addEventListener("click",()=>openArticle(i));items.append(b)})}
+
+function fill(p,text,g){
+ let last=0,m;RE.lastIndex=0;
+ while((m=RE.exec(text))){
+  if(m.index>last)p.append(text.slice(last,m.index));
+  const d=g[m[0].toLowerCase()];
+  if(d){const s=document.createElement("span");s.className="w";s.textContent=m[0];s.tabIndex=0;s.setAttribute("role","button");s._d=d;s._w=m[0];p.append(s)}
+  else p.append(m[0]);
+  last=RE.lastIndex}
+ if(last<text.length)p.append(text.slice(last))}
+
+function openArticle(i){
+ const a=data.articles[i];
+ hidePop();
+ box.querySelectorAll("p").forEach(p=>p.remove());
+ $("title").textContent=a.title||"";
+ const meta=$("meta");meta.replaceChildren(a.date+" ");
+ if(/^https:\/\//.test(a.url||"")){const l=document.createElement("a");l.href=a.url;l.target="_blank";l.rel="noopener";l.textContent="Оригинал";meta.append(l)}
+ a.text.split("\n\n").forEach(t=>{const p=document.createElement("p");fill(p,t,a.g||{});box.insertBefore(p,pop)});
+ $("list").hidden=true;$("read").hidden=false;scrollTo(0,0)}
+
+$("back").addEventListener("click",()=>{hidePop();$("read").hidden=true;$("list").hidden=false;scrollTo(0,0)});
+
+function hidePop(){pop.style.display="none";if(cur)cur.classList.remove("on");cur=null}
+function showPop(s){
+ if(cur)cur.classList.remove("on");cur=s;s.classList.add("on");
+ const d=s._d;pop.replaceChildren();
+ const b=document.createElement("b");b.textContent=d.l||s._w;
+ const r=document.createElement("span");r.className="ru";r.textContent=d.r;
+ pop.append(b,r);
+ if(d.n){const n=document.createElement("small");n.textContent=d.n;pop.append(n)}
+ pop.style.display="block";
+ const a=box.getBoundingClientRect(),w=s.getBoundingClientRect();
+ let left=w.left-a.left+w.width/2-pop.offsetWidth/2;
+ left=Math.max(0,Math.min(left,a.width-pop.offsetWidth));
+ let top=w.top-a.top-pop.offsetHeight-8;
+ if(w.top-pop.offsetHeight-16<0)top=w.bottom-a.top+8;
+ pop.style.left=left+"px";pop.style.top=top+"px"}
+
+document.addEventListener("click",e=>{
+ const s=e.target.closest(".w");
+ if(s){s===cur?hidePop():showPop(s)}else if(!pop.contains(e.target))hidePop()});
+document.addEventListener("keydown",e=>{
+ if(e.key==="Escape")hidePop();
+ if(e.key==="Enter"&&e.target.classList&&e.target.classList.contains("w"))e.target.click()});
+</script>
+</body>
+</html>
 
