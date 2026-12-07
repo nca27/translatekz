@@ -29,7 +29,7 @@ PER_DAY = int(os.getenv("NEWS_PER_DAY", "3"))         # сколько ново�
 MIN_CHARS = int(os.getenv("MIN_CHARS", "900"))        # короче — пропускаем
 MAX_CHARS = int(os.getenv("MAX_CHARS", "8000"))       # длиннее — обрезаем по абзацу
 KEEP = int(os.getenv("KEEP_ARTICLES", "15"))          # сколько статей хранить на странице
-CHUNK = 1800                                          # размер куска текста для одного запроса
+CHUNK = 4000                                          # размер куска текста для одного запроса
 MAX_CHECK = 30                                        # сколько ссылок проверять за один запуск
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -140,6 +140,10 @@ def chunks(text):
 
 # ---------- Gemini ----------
 
+class QuotaError(Exception):
+    pass
+
+
 def ask_gemini(prompt):
     last_error = None
     for model in GEMINI_MODELS:
@@ -161,7 +165,7 @@ def ask_gemini(prompt):
             raise RuntimeError(f"Gemini {model}: {r.status_code} {r.text[:300]}")
         parts = r.json()["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    raise RuntimeError(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
+    raise QuotaError(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
 
 
 def glossary_for(chunk):
@@ -176,6 +180,8 @@ def glossary_for(chunk):
                     out[word.lower()] = {k: str(v).strip() for k, v in d.items()
                                          if k in ("l", "r", "n") and v}
             return out
+        except QuotaError:
+            raise
         except Exception as e:
             print(f"Словарь не получился (попытка {attempt}): {e}")
             time.sleep(13)
@@ -217,9 +223,14 @@ def main():
         text = trim(text)
         print(f"Беру: {title[:60]} ({len(text)} зн.)")
         gloss = {}
-        for part in chunks(text):
-            gloss.update(glossary_for(part))
-            time.sleep(13)  # бесплатный тариф Gemini ограничивает число запросов в минуту
+        try:
+            for part in chunks(text):
+                gloss.update(glossary_for(part))
+                time.sleep(13)  # бесплатный тариф Gemini ограничивает число запросов в минуту
+        except QuotaError as e:
+            print(f"Gemini сейчас недоступен или кончился лимит: {str(e)[:200]}")
+            print("Останавливаюсь, чтобы не тратить лимит. Запустите позже.")
+            break
         if not gloss:
             print("Переводов нет — пропускаю, попробую в другой раз")
             continue
