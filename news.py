@@ -164,24 +164,39 @@ class QuotaError(Exception):
 def ask_gemini(prompt):
     last_error = None
     for model in GEMINI_MODELS:
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            headers={"x-goog-api-key": GEMINI_API_KEY},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json",
-                                     "temperature": 0.2, "maxOutputTokens": 20000},
-            },
-            timeout=120,
-        )
-        if r.status_code in (429, 404, 503):  # лимит, модель недоступна, перегрузка
-            last_error = f"{model}: {r.status_code} {r.text[:200]}"
-            print(f"Gemini {last_error} — пробую следующую модель")
-            continue
-        if not r.ok:
-            raise RuntimeError(f"Gemini {model}: {r.status_code} {r.text[:300]}")
-        parts = r.json()["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        for attempt in (1, 2, 3):
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json",
+                                         "temperature": 0.2, "maxOutputTokens": 20000},
+                },
+                timeout=120,
+            )
+            if r.status_code == 404:  # такой модели нет
+                last_error = f"{model}: 404"
+                print(f"Gemini {last_error} — пробую следующую модель")
+                break
+            if r.status_code in (429, 503):  # лимит или перегрузка
+                body = r.text.replace("\n", " ")
+                last_error = f"{model}: {r.status_code} {body[:700]}"
+                print(f"Gemini {last_error}")
+                if "PerDay" in body:  # дневной лимит — ждать бесполезно
+                    print("Это дневной лимит, ждать бесполезно.")
+                    break
+                m = re.search(r'"retryDelay":\s*"(\d+)', body)
+                wait = int(m.group(1)) + 2 if m else 20
+                if attempt < 3 and wait <= 70:
+                    print(f"Жду {wait} с и повторяю")
+                    time.sleep(wait)
+                    continue
+                break
+            if not r.ok:
+                raise RuntimeError(f"Gemini {model}: {r.status_code} {r.text[:300]}")
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts if not p.get("thought"))
     raise QuotaError(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
 
 
