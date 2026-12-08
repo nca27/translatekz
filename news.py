@@ -57,24 +57,25 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 
 PROMPT = """Ты помогаешь русскоязычному человеку читать новости на казахском языке.
-Ниже фрагмент новости. Для КАЖДОГО слова из фрагмента дай начальную (словарную) форму
-и от 1 до 3 значений перевода на русский. Первое значение — то, которое подходит в этом тексте;
-остальные — другие частые значения слова (только если они действительно есть).
-Имена и названия — просто русская запись или оригинал. Числа не нужны.
-Каждое слово дай один раз; ключ — слово в нижнем регистре ровно в той форме, как оно в тексте.
+Ниже фрагмент новости. Для КАЖДОГО слова из фрагмента напиши одну строку в формате:
+слово | начальная форма | значение 1; значение 2; значение 3
 
-Ответь ТОЛЬКО JSON-объектом, без пояснений:
-{"слово": {"l": "начальная форма", "r": ["значение 1", "значение 2"]}}
+Правила:
+- слово пиши в нижнем регистре ровно в той форме, как в тексте; каждое слово один раз;
+- значений перевода на русский от 1 до 3, коротко: первое подходит именно в этом тексте,
+  остальные — другие частые значения слова (только если они действительно есть);
+- имена и названия: в третьей части просто русская запись или оригинал; числа не нужны;
+- никаких заголовков, нумерации и пояснений — только строки.
 
 Фрагмент:
 """
 
-FILL_PROMPT = """Переведи казахские слова из новости на русский. Для каждого слова дай начальную
-(словарную) форму и от 1 до 3 значений (первое — самое подходящее для новости).
-Имена и названия — просто русская запись или оригинал.
+FILL_PROMPT = """Переведи казахские слова из новости на русский. Для КАЖДОГО слова напиши одну строку:
+слово | начальная форма | значение 1; значение 2; значение 3
 
-Ответь ТОЛЬКО JSON-объектом, без пояснений:
-{"слово": {"l": "начальная форма", "r": ["значение 1", "значение 2"]}}
+Правила: слово пиши ровно как в списке; значений от 1 до 3, коротко (первое — самое подходящее
+для новости); имена и названия — просто русская запись или оригинал; никаких заголовков,
+нумерации и пояснений — только строки.
 
 """
 
@@ -174,8 +175,7 @@ def ask_gemini(prompt):
                 headers={"x-goog-api-key": GEMINI_API_KEY},
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json",
-                                         "temperature": 0.2, "maxOutputTokens": 20000},
+                    "generationConfig": {"temperature": 0.2, "maxOutputTokens": 20000},
                 },
                 timeout=120,
             )
@@ -214,7 +214,6 @@ def ask_groq(prompt):
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.2,
                 "max_tokens": 8000,
-                "response_format": {"type": "json_object"},
             },
             timeout=120,
         )
@@ -238,9 +237,11 @@ def ask_groq(prompt):
 gemini_down = False  # после первого отказа Gemini в этом запуске сразу идём в Groq
 
 
-def ask_llm(prompt):
+def ask_llm(prompt, force_groq=False):
     """Сначала Gemini; если недоступен — Groq (если задан ключ)."""
     global gemini_down
+    if force_groq and GROQ_API_KEY:
+        return ask_groq(prompt)
     if not gemini_down:
         try:
             return ask_gemini(prompt)
@@ -254,40 +255,42 @@ def ask_llm(prompt):
     return ask_groq(prompt)
 
 
-def clean_entries(data):
-    """Приводит ответ Gemini к виду {слово: {"r": [значения], "l": начальная форма}}."""
+def parse_lines(raw):
+    """Разбирает строки вида «слово | начальная форма | значение 1; значение 2»."""
     out = {}
-    for word, d in data.items():
-        if not isinstance(d, dict):
+    for line in raw.splitlines():
+        line = line.strip().strip("`").strip()
+        if line.count("|") < 2:
             continue
-        r = d.get("r")
-        if isinstance(r, str):
-            r = [r]
-        if not isinstance(r, list):
+        parts = [x.strip() for x in line.split("|")]
+        word = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", parts[0]).strip("«»“”\"'[]() ").lower()
+        if not word or " " in word or word == "слово":
             continue
-        r = [str(x).strip() for x in r if str(x).strip()][:3]
-        if not r:
+        meanings = [m.strip() for m in parts[2].split(";") if m.strip()][:3]
+        if not meanings:
             continue
-        entry = {"r": r}
-        lemma = str(d.get("l", "")).strip()
-        if lemma and lemma.lower() != word.lower():
+        entry = {"r": meanings}
+        lemma = parts[1].strip()
+        if lemma and lemma.lower() != word:
             entry["l"] = lemma
-        out[word.lower()] = entry
+        out[word] = entry
     return out
 
 
 def translate(prompt):
     for attempt in (1, 2):
         try:
-            raw = ask_llm(prompt).strip()
-            raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
-            data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
-            return clean_entries(data)
+            # со второй попытки, если есть ключ, пробуем другую нейросеть (Groq)
+            raw = ask_llm(prompt, force_groq=(attempt == 2)).strip()
+            entries = parse_lines(raw)
+            if entries:
+                return entries
+            print(f"Ответ нейросети не разобран (попытка {attempt}). Начало ответа: {raw[:200]!r}")
         except QuotaError:
             raise
         except Exception as e:
             print(f"Словарь не получился (попытка {attempt}): {e}")
-            time.sleep(13)
+        time.sleep(5)
     return {}
 
 
@@ -305,18 +308,22 @@ def fill_gaps(articles):
             continue
         title = a.get("title", "")
         print(f"Не хватает переводов ({len(missing)}): {title[:50]}")
+        got_any = False
         try:
             for i in range(0, len(missing), FILL_BATCH):
                 if used >= MAX_FILL_REQUESTS:
                     return
                 used += 1
                 batch = ", ".join(missing[i:i + FILL_BATCH])
-                g.update(translate(FILL_PROMPT + f"Заголовок новости: {title}\n\nСлова:\n" + batch))
+                got = translate(FILL_PROMPT + f"Заголовок новости: {title}\n\nСлова:\n" + batch)
+                g.update(got)
+                got_any = got_any or bool(got)
                 time.sleep(13)
         except QuotaError:
             a["lim"] = True
             raise
-        a["tries"] = a.get("tries", 0) + 1
+        if got_any:
+            a["tries"] = a.get("tries", 0) + 1
         if not (words_of(a["text"]) - set(g)):
             a.pop("lim", None)
 
