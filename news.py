@@ -4,12 +4,12 @@
 Что делает:
 1. Открывает казахскую версию Tengrinews и собирает ссылки на статьи.
 2. Из свежих статей выбирает 3 новые, ближе всего к нужной длине (по умолчанию ~150 слов).
-3. Через Gemini готовит для каждого слова перевод (1–3 значения).
+3. Через Groq готовит для каждого слова перевод (1–3 значения).
 4. Если каких-то слов не хватает (например, кончился лимит), достраивает их при следующем запуске.
 5. Сохраняет результат в docs/news.json — его показывает страница docs/index.html.
 
 Запуск:  python news.py
-Нужен только секрет GEMINI_API_KEY.
+Нужен секрет GROQ_API_KEY.
 """
 
 import json
@@ -38,16 +38,12 @@ FILL_BATCH = 150                                         # слов в одно�
 MAX_FILL_REQUESTS = 6                                    # запросов на достройку за один запуск
 MAX_FILL_TRIES = 3                                       # сколько раз пытаться достроить статью
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-if not GEMINI_API_KEY:
-    sys.exit("ОШИБКА: секрет GEMINI_API_KEY пустой или не найден.")
-GEMINI_MODELS = [m.strip() for m in
-                 os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
-                 if m.strip()]
-
-# Запасная нейросеть: включается, если у Gemini кончился лимит (секрет GROQ_API_KEY)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+if not GROQ_API_KEY:
+    sys.exit("ОШИБКА: секрет GROQ_API_KEY пустой или не найден. Проверьте Settings → "
+             "Secrets and variables → Actions → Repository secrets.")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_TPM = int(os.getenv("GROQ_TPM", "10000"))  # токенов в минуту, которые не хотим превышать
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "docs" / "news.json"
@@ -82,6 +78,7 @@ FILL_PROMPT = """Переведи казахские слова из новос�
 WORD_RE = re.compile(r"[^\W\d_]+(?:[-’'][^\W\d_]+)*")
 ID_RE = re.compile(r"-(\d{5,8})/?$")
 KZ_LETTERS = set("әғқңөұүһіӘҒҚҢӨҰҮҺІ")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
 # ---------- поиск и чтение статей ----------
@@ -110,11 +107,31 @@ def article_id(url):
     return m.group(1) if m else url
 
 
+def extract_pub(soup):
+    """Дата и время выхода оригинальной новости (строка ISO) или пустая строка."""
+    for css, attr in (('meta[property="article:published_time"]', "content"),
+                      ('meta[name="article:published_time"]', "content"),
+                      ('meta[itemprop="datePublished"]', "content"),
+                      ('time[itemprop="datePublished"]', "datetime"),
+                      ('meta[property="og:published_time"]', "content"),
+                      ("time[datetime]", "datetime")):
+        tag = soup.select_one(css)
+        value = (tag.get(attr) or "").strip() if tag else ""
+        if DATE_RE.match(value):
+            return value
+    for sc in soup.find_all("script", type="application/ld+json"):
+        m = re.search(r'"datePublished"\s*:\s*"([^"]+)"', sc.string or sc.get_text() or "")
+        if m and DATE_RE.match(m.group(1).strip()):
+            return m.group(1).strip()
+    return ""
+
+
 def fetch_article(url):
-    """Возвращает (заголовок, текст). Текст — абзацы через пустую строку."""
+    """Возвращает (заголовок, текст, дата выхода). Текст — абзацы через пустую строку."""
     r = requests.get(url, headers=HEADERS, timeout=30)
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
+    pub = extract_pub(soup)  # до удаления скриптов: дата может лежать в них
     for tag in soup(["script", "style", "nav", "footer", "aside", "header", "form", "noscript"]):
         tag.decompose()
     h1 = soup.find("h1")
@@ -128,9 +145,9 @@ def fetch_article(url):
             continue
         groups.setdefault(id(p.parent), []).append(t)
     if not groups:
-        return title, ""
+        return title, "", pub
     paras = max(groups.values(), key=lambda g: sum(len(t) for t in g))
-    return title, "\n\n".join(paras)
+    return title, "\n\n".join(paras), pub
 
 
 def looks_kazakh(text):
@@ -160,51 +177,17 @@ def words_of(text):
     return {w.lower() for w in WORD_RE.findall(text)}
 
 
-# ---------- Gemini ----------
+# ---------- Groq ----------
 
 class QuotaError(Exception):
-    """Лимит Gemini кончился или модели недоступны."""
+    """Лимит Groq кончился или сервис недоступен."""
 
 
-def ask_gemini(prompt):
-    last_error = None
-    for model in GEMINI_MODELS:
-        for attempt in (1, 2, 3):
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.2, "maxOutputTokens": 20000},
-                },
-                timeout=120,
-            )
-            if r.status_code == 404:  # такой модели нет
-                last_error = f"{model}: 404"
-                print(f"Gemini {last_error} — пробую следующую модель")
-                break
-            if r.status_code in (429, 503):  # лимит или перегрузка
-                body = r.text.replace("\n", " ")
-                last_error = f"{model}: {r.status_code} {body[:700]}"
-                print(f"Gemini {last_error}")
-                if "PerDay" in body:  # дневной лимит — ждать бесполезно
-                    print("Это дневной лимит, ждать бесполезно.")
-                    break
-                m = re.search(r'"retryDelay":\s*"(\d+)', body)
-                wait = int(m.group(1)) + 2 if m else 20
-                if attempt < 3 and wait <= 70:
-                    print(f"Жду {wait} с и повторяю")
-                    time.sleep(wait)
-                    continue
-                break
-            if not r.ok:
-                raise RuntimeError(f"Gemini {model}: {r.status_code} {r.text[:300]}")
-            parts = r.json()["candidates"][0]["content"]["parts"]
-            return "".join(p.get("text", "") for p in parts if not p.get("thought"))
-    raise QuotaError(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
+last_tokens = 0  # сколько токенов потратил последний запрос
 
 
 def ask_groq(prompt):
+    global last_tokens
     for attempt in (1, 2):
         r = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
@@ -222,37 +205,26 @@ def ask_groq(prompt):
                 wait = float(r.headers.get("retry-after", "20"))
             except ValueError:
                 wait = 20
-            if wait <= 60:
+            if wait <= 90:
                 print(f"Groq: лимит в минуту, жду {wait:.0f} с и повторяю")
                 time.sleep(wait + 1)
                 continue
         if r.status_code in (404, 429, 500, 502, 503):
-            raise QuotaError(f"Groq {GROQ_MODEL}: {r.status_code} {r.text.replace(chr(10), ' ')[:500]}")
+            hint = (" (такой модели нет — проверьте название в консоли Groq и задайте GROQ_MODEL)"
+                    if r.status_code == 404 else "")
+            raise QuotaError(f"Groq {GROQ_MODEL}: {r.status_code}{hint} "
+                             f"{r.text.replace(chr(10), ' ')[:500]}")
         if not r.ok:
             raise RuntimeError(f"Groq: {r.status_code} {r.text[:300]}")
-        return r.json()["choices"][0]["message"]["content"]
+        data = r.json()
+        last_tokens = int(data.get("usage", {}).get("total_tokens", 0) or 0)
+        return data["choices"][0]["message"]["content"]
     raise QuotaError("Groq: не удалось получить ответ")
 
 
-gemini_down = False  # после первого отказа Gemini в этом запуске сразу идём в Groq
-
-
-def ask_llm(prompt, force_groq=False):
-    """Сначала Gemini; если недоступен — Groq (если задан ключ)."""
-    global gemini_down
-    if force_groq and GROQ_API_KEY:
-        return ask_groq(prompt)
-    if not gemini_down:
-        try:
-            return ask_gemini(prompt)
-        except QuotaError as e:
-            if not GROQ_API_KEY:
-                raise
-            gemini_down = True
-            print(f"Gemini недоступен ({str(e)[:150]}) — дальше работаю через Groq")
-    if not GROQ_API_KEY:
-        raise QuotaError("Gemini недоступен, а ключ Groq не задан")
-    return ask_groq(prompt)
+def pace():
+    """Пауза между запросами, чтобы не упереться в лимит токенов в минуту."""
+    time.sleep(max(5.0, last_tokens * 60.0 / GROQ_TPM))
 
 
 def parse_lines(raw):
@@ -280,8 +252,7 @@ def parse_lines(raw):
 def translate(prompt):
     for attempt in (1, 2):
         try:
-            # со второй попытки, если есть ключ, пробуем другую нейросеть (Groq)
-            raw = ask_llm(prompt, force_groq=(attempt == 2)).strip()
+            raw = ask_groq(prompt).strip()
             entries = parse_lines(raw)
             if entries:
                 return entries
@@ -290,7 +261,7 @@ def translate(prompt):
             raise
         except Exception as e:
             print(f"Словарь не получился (попытка {attempt}): {e}")
-        time.sleep(5)
+        pace()
     return {}
 
 
@@ -318,7 +289,7 @@ def fill_gaps(articles):
                 got = translate(FILL_PROMPT + f"Заголовок новости: {title}\n\nСлова:\n" + batch)
                 g.update(got)
                 got_any = got_any or bool(got)
-                time.sleep(13)
+                pace()
         except QuotaError:
             a["lim"] = True
             raise
@@ -326,6 +297,21 @@ def fill_gaps(articles):
             a["tries"] = a.get("tries", 0) + 1
         if not (words_of(a["text"]) - set(g)):
             a.pop("lim", None)
+
+
+def backfill_pub(articles):
+    """Для сохранённых статей без даты выхода пробует найти её на странице оригинала."""
+    for a in articles:
+        if "pub" in a or not str(a.get("url", "")).startswith("https://"):
+            continue
+        try:
+            r = requests.get(a["url"], headers=HEADERS, timeout=30)
+            r.raise_for_status()
+            a["pub"] = extract_pub(BeautifulSoup(r.text, "html.parser"))
+        except Exception as e:
+            print(f"Не удалось узнать дату выхода {a['url']}: {e}")
+            continue
+        time.sleep(0.5)
 
 
 # ---------- основная часть ----------
@@ -351,7 +337,7 @@ def main():
             continue
         checked += 1
         try:
-            title, text = fetch_article(url)
+            title, text, pub = fetch_article(url)
         except Exception as e:
             print(f"Не открылась статья {url}: {e}")
             continue
@@ -362,22 +348,23 @@ def main():
         if not looks_kazakh(text):
             print(f"Не на казахском: {url}")
             continue
-        cands.append({"id": aid, "url": url, "title": title, "text": trim(text), "words": words})
+        cands.append({"id": aid, "url": url, "title": title, "text": trim(text),
+                      "words": words, "pub": pub})
         time.sleep(0.5)
 
     # 2. Выбираем те, что ближе всего к нужной длине
     cands.sort(key=lambda c: abs(c["words"] - TARGET_WORDS))
     new, quota = [], False
     for c in cands[:PER_DAY]:
-        print(f"Беру: {c['title'][:60]} ({c['words']} слов)")
-        art = {"id": c["id"], "url": c["url"], "title": c["title"],
+        print(f"Беру: {c['title'][:60]} ({c['words']} слов, дата выхода: {c['pub'] or 'не найдена'})")
+        art = {"id": c["id"], "url": c["url"], "title": c["title"], "pub": c["pub"],
                "date": date.today().isoformat(), "text": c["text"], "g": {}}
         try:
             for part in chunks(c["text"]):
                 art["g"].update(translate(PROMPT + part))
-                time.sleep(13)  # бесплатный тариф Gemini ограничивает число запросов в минуту
+                pace()
         except QuotaError as e:
-            print(f"Нейросети недоступны (лимит или перегрузка): {str(e)[:300]}")
+            print(f"Groq недоступен или кончился лимит: {str(e)[:300]}")
             art["lim"] = True
             quota = True
         new.append(art)
@@ -390,12 +377,13 @@ def main():
         print("Новых подходящих статей нет.")
     articles = (new + articles)[:KEEP]
 
-    # 3. Достраиваем недостающие переводы
+    # 3. Достраиваем недостающие переводы и даты выхода
     if not quota:
         try:
             fill_gaps(articles)
         except QuotaError as e:
-            print(f"Нейросети недоступны при достройке: {str(e)[:300]}")
+            print(f"Groq недоступен при достройке: {str(e)[:300]}")
+    backfill_pub(articles)
 
     if not articles:
         return
