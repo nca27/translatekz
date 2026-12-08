@@ -45,6 +45,10 @@ GEMINI_MODELS = [m.strip() for m in
                  os.getenv("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite").split(",")
                  if m.strip()]
 
+# Запасная нейросеть: включается, если у Gemini кончился лимит (секрет GROQ_API_KEY)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
 ROOT = Path(__file__).parent
 OUT = ROOT / "docs" / "news.json"
 SEEN = ROOT / "seen.json"
@@ -200,6 +204,56 @@ def ask_gemini(prompt):
     raise QuotaError(f"Все модели Gemini недоступны. Последняя ошибка: {last_error}")
 
 
+def ask_groq(prompt):
+    for attempt in (1, 2):
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            json={
+                "model": GROQ_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "max_tokens": 8000,
+                "response_format": {"type": "json_object"},
+            },
+            timeout=120,
+        )
+        if r.status_code == 429 and attempt == 1:
+            try:
+                wait = float(r.headers.get("retry-after", "20"))
+            except ValueError:
+                wait = 20
+            if wait <= 60:
+                print(f"Groq: лимит в минуту, жду {wait:.0f} с и повторяю")
+                time.sleep(wait + 1)
+                continue
+        if r.status_code in (404, 429, 500, 502, 503):
+            raise QuotaError(f"Groq {GROQ_MODEL}: {r.status_code} {r.text.replace(chr(10), ' ')[:500]}")
+        if not r.ok:
+            raise RuntimeError(f"Groq: {r.status_code} {r.text[:300]}")
+        return r.json()["choices"][0]["message"]["content"]
+    raise QuotaError("Groq: не удалось получить ответ")
+
+
+gemini_down = False  # после первого отказа Gemini в этом запуске сразу идём в Groq
+
+
+def ask_llm(prompt):
+    """Сначала Gemini; если недоступен — Groq (если задан ключ)."""
+    global gemini_down
+    if not gemini_down:
+        try:
+            return ask_gemini(prompt)
+        except QuotaError as e:
+            if not GROQ_API_KEY:
+                raise
+            gemini_down = True
+            print(f"Gemini недоступен ({str(e)[:150]}) — дальше работаю через Groq")
+    if not GROQ_API_KEY:
+        raise QuotaError("Gemini недоступен, а ключ Groq не задан")
+    return ask_groq(prompt)
+
+
 def clean_entries(data):
     """Приводит ответ Gemini к виду {слово: {"r": [значения], "l": начальная форма}}."""
     out = {}
@@ -225,7 +279,7 @@ def clean_entries(data):
 def translate(prompt):
     for attempt in (1, 2):
         try:
-            raw = ask_gemini(prompt).strip()
+            raw = ask_llm(prompt).strip()
             raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
             data = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
             return clean_entries(data)
@@ -316,7 +370,7 @@ def main():
                 art["g"].update(translate(PROMPT + part))
                 time.sleep(13)  # бесплатный тариф Gemini ограничивает число запросов в минуту
         except QuotaError as e:
-            print(f"Gemini сейчас недоступен или кончился лимит: {str(e)[:200]}")
+            print(f"Нейросети недоступны (лимит или перегрузка): {str(e)[:300]}")
             art["lim"] = True
             quota = True
         new.append(art)
@@ -334,7 +388,7 @@ def main():
         try:
             fill_gaps(articles)
         except QuotaError as e:
-            print(f"Лимит Gemini при достройке: {str(e)[:200]}")
+            print(f"Нейросети недоступны при достройке: {str(e)[:300]}")
 
     if not articles:
         return
