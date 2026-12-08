@@ -107,7 +107,7 @@ function showPop(s){
   const r=document.createElement("span");r.className="ru";r.textContent=rs[0];pop.append(r);
   if(rs.length>1){const n=document.createElement("small");n.textContent="также: "+rs.slice(1).join("; ");pop.append(n)}
  }else{
-  const n=document.createElement("small");n.textContent=s._lim?"Закончился лимит Gemini":"Нет перевода";pop.append(n)}
+  const n=document.createElement("small");n.textContent=s._lim?"Закончился лимит?":"Нет перевода";pop.append(n)}
  pop.style.display="block";
  const a=box.getBoundingClientRect(),w=s.getBoundingClientRect();
  let left=w.left-a.left+w.width/2-pop.offsetWidth/2;
