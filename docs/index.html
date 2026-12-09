@@ -25,6 +25,10 @@ h2{font-size:1.6rem;line-height:1.25;margin:.5rem 0 1.25rem;font-weight:600}
 #back{background:none;border:0;color:var(--accent);font:1rem system-ui,sans-serif;padding:.25rem 0;cursor:pointer}
 .src a{color:var(--accent)}
 #meta{font-size:.8rem}
+.tabs{display:flex;gap:.5rem;margin:0 0 1.25rem}
+.tab{flex:1;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:.55rem 1rem;font:600 .95rem system-ui,sans-serif;cursor:pointer}
+.tab[aria-selected="true"]{background:var(--accent);color:var(--bg);border-color:var(--accent)}
+.tab:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .item small{font-size:.8rem}
 article{position:relative;font-size:1.25rem;line-height:1.75}
 article p{margin:0 0 1.25rem}
@@ -42,7 +46,11 @@ article p{margin:0 0 1.25rem}
 <main>
 <section id="list">
 <h1>Оқу</h1>
-<p class="hint">Выберите новость. В тексте нажмите на любое слово с пунктирной чертой — появится перевод.</p>
+<div class="tabs" role="tablist">
+<button class="tab" type="button" role="tab" id="tab-news" aria-selected="true">Новости</button>
+<button class="tab" type="button" role="tab" id="tab-dialogs" aria-selected="false">Диалоги</button>
+</div>
+<p class="hint">Выберите текст. В тексте нажмите на любое слово с пунктирной чертой — появится перевод.</p>
 <div id="items">Загружаю…</div>
 </section>
 <section id="read" hidden>
@@ -56,24 +64,34 @@ article p{margin:0 0 1.25rem}
 const $=id=>document.getElementById(id);
 const box=$("text"),pop=$("pop");
 const RE=/[\p{L}\p{M}]+(?:[-’'][\p{L}\p{M}]+)*/gu;
-let data=null,cur=null;
+let data=null,dl=null,mode="news",cur=null;
 function fmt(iso){const d=new Date(iso);if(!iso||isNaN(d))return"";
  const o={day:"numeric",month:"long",year:"numeric"};
  if(/T/.test(iso)){o.hour="2-digit";o.minute="2-digit"}
  return d.toLocaleString("ru-RU",o)}
 
-fetch("news.json",{cache:"no-store"}).then(r=>{if(!r.ok)throw 0;return r.json()}).then(d=>{data=d;renderList()}).catch(()=>{
- $("items").textContent="Новостей пока нет. Запустите «Daily news» во вкладке Actions на GitHub и обновите страницу."});
+const load=f=>fetch(f,{cache:"no-store"}).then(r=>{if(!r.ok)throw 0;return r.json()}).catch(()=>null);
+Promise.all([load("news.json"),load("dialogs.json")]).then(([n,d])=>{data=n||{articles:[]};dl=d||{items:[]};renderList()});
+const cur_list=()=>mode==="news"?(data.articles||[]):(dl.items||[]);
+const KIND_RU={"диалог":"Диалог","рассказ с диалогами":"Рассказ с диалогами","монолог":"Монолог"};
+const kindName=k=>KIND_RU[k]||"Бытовая сценка";
+function setMode(m){mode=m;
+ $("tab-news").setAttribute("aria-selected",m==="news");
+ $("tab-dialogs").setAttribute("aria-selected",m==="dialogs");
+ renderList()}
+$("tab-news").addEventListener("click",()=>setMode("news"));
+$("tab-dialogs").addEventListener("click",()=>setMode("dialogs"));
 
 function renderList(){
  const items=$("items");items.replaceChildren();
- const list=data.articles||[];
- if(!list.length){items.textContent="Новостей пока нет.";return}
+ const list=cur_list();
+ if(!list.length){items.textContent=mode==="news"?"Новостей пока нет.":"Диалогов пока нет. Первый появится после ближайшего запуска Daily news.";return}
  list.forEach((a,i)=>{
   const b=document.createElement("button");b.type="button";b.className="item";
   const t=document.createElement("b");t.textContent=a.title||"Без заголовка";
   const s=document.createElement("small");
-  s.textContent=(a.pub&&fmt(a.pub)?fmt(a.pub)+", ":"")+a.text.split(/\s+/).length+" слов";
+  const words=a.text.split(/\s+/).length+" слов";
+  s.textContent=mode==="news"?(a.pub&&fmt(a.pub)?fmt(a.pub)+", ":"")+words:kindName(a.kind)+", "+fmt(a.date)+", "+words;
   b.append(t,s);b.addEventListener("click",()=>openArticle(i));items.append(b)})}
 
 function fill(p,text,g,lim){
@@ -86,11 +104,13 @@ function fill(p,text,g,lim){
  if(last<text.length)p.append(text.slice(last))}
 
 function openArticle(i){
- const a=data.articles[i];
+ const a=cur_list()[i];
  hidePop();
  box.querySelectorAll("p").forEach(p=>p.remove());
  $("title").textContent=a.title||"";
- const meta=$("meta");const when=a.pub?fmt(a.pub):"";meta.replaceChildren(when?"Опубликовано "+when+" · ":"Добавлено "+a.date+" · ");
+ const meta=$("meta");const when=a.pub?fmt(a.pub):"";
+ if(mode==="dialogs"){meta.replaceChildren(kindName(a.kind)+" · создано нейросетью, возможны неточности · "+fmt(a.date))}
+ else meta.replaceChildren(when?"Опубликовано "+when+" · ":"Добавлено "+a.date+" · ");
  if(/^https:\/\//.test(a.url||"")){const l=document.createElement("a");l.href=a.url;l.target="_blank";l.rel="noopener";l.textContent="Оригинал";meta.append(l)}
  a.text.split("\n\n").forEach(t=>{const p=document.createElement("p");fill(p,t,a.g||{},a.lim);box.insertBefore(p,pop)});
  $("list").hidden=true;$("read").hidden=false;scrollTo(0,0)}
@@ -107,7 +127,7 @@ function showPop(s){
   const r=document.createElement("span");r.className="ru";r.textContent=rs[0];pop.append(r);
   if(rs.length>1){const n=document.createElement("small");n.textContent="также: "+rs.slice(1).join("; ");pop.append(n)}
  }else{
-  const n=document.createElement("small");n.textContent=s._lim?"Закончился лимит?":"Нет перевода";pop.append(n)}
+  const n=document.createElement("small");n.textContent=s._lim?"Закончился лимит нейросети":"Нет перевода";pop.append(n)}
  pop.style.display="block";
  const a=box.getBoundingClientRect(),w=s.getBoundingClientRect();
  let left=w.left-a.left+w.width/2-pop.offsetWidth/2;
