@@ -32,18 +32,19 @@ MIN_WORDS = int(os.getenv("MIN_WORDS", "80"))            # короче — пр
 MAX_WORDS = int(os.getenv("MAX_WORDS", "600"))           # длиннее — пропускаем
 MAX_CHARS = 8000                                         # защита от слишком длинных текстов
 KEEP = int(os.getenv("KEEP_ARTICLES", "15"))             # сколько статей хранить на странице
-CHUNK = 3000                                             # размер куска текста для одного запроса
+CHUNK = 1500                                             # размер куска текста для одного запроса
 MAX_CHECK = 25                                           # сколько ссылок проверять за запуск
-FILL_BATCH = 150                                         # слов в одном запросе при достройке
-MAX_FILL_REQUESTS = 6                                    # запросов на достройку за один запуск
+FILL_BATCH = 120                                         # слов в одном запросе при достройке
+MAX_FILL_REQUESTS = 10                                    # запросов на достройку за один запуск
 MAX_FILL_TRIES = 3                                       # сколько раз пытаться достроить статью
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 if not GROQ_API_KEY:
     sys.exit("ОШИБКА: секрет GROQ_API_KEY пустой или не найден. Проверьте Settings → "
              "Secrets and variables → Actions → Repository secrets.")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-GROQ_TPM = int(os.getenv("GROQ_TPM", "10000"))  # токенов в минуту, которые не хотим превышать
+GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip()   # пусто = выбрать автоматически из доступных
+GROQ_TPM = int(os.getenv("GROQ_TPM", "7000"))       # токенов в минуту, которые не хотим превышать
+GROQ_MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "6000"))
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "docs" / "news.json"
@@ -183,21 +184,56 @@ class QuotaError(Exception):
     """Лимит Groq кончился или сервис недоступен."""
 
 
+PREFERRED_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+NOT_TEXT = ("whisper", "tts", "orpheus", "guard", "safeguard", "compound", "embed", "distil")
+_model = None
 last_tokens = 0  # сколько токенов потратил последний запрос
+
+
+def get_model():
+    """Название модели Groq: из GROQ_MODEL или подбирается из списка доступных этому ключу."""
+    global _model
+    if _model:
+        return _model
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models",
+                         headers={"Authorization": f"Bearer {GROQ_API_KEY}"}, timeout=30)
+        r.raise_for_status()
+        ids = [m["id"] for m in r.json().get("data", [])]
+    except Exception as e:
+        print(f"Не удалось получить список моделей Groq: {e}")
+        _model = GROQ_MODEL or PREFERRED_MODELS[0]
+        return _model
+    print("Доступные модели Groq: " + ", ".join(sorted(ids)))
+    if GROQ_MODEL and GROQ_MODEL in ids:
+        _model = GROQ_MODEL
+    else:
+        if GROQ_MODEL:
+            print(f"Модели {GROQ_MODEL} нет в списке — выбираю другую")
+        chat = sorted(i for i in ids if not any(w in i.lower() for w in NOT_TEXT))
+        _model = next((m for m in PREFERRED_MODELS if m in ids), chat[0] if chat else "")
+    if not _model:
+        sys.exit("ОШИБКА: у этого ключа Groq нет доступных текстовых моделей.")
+    print(f"Использую модель Groq: {_model}")
+    return _model
 
 
 def ask_groq(prompt):
     global last_tokens
+    model = get_model()
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "max_tokens": GROQ_MAX_TOKENS,
+    }
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"  # меньше «размышлений» — быстрее и дешевле по токенам
     for attempt in (1, 2):
         r = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json={
-                "model": GROQ_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2,
-                "max_tokens": 8000,
-            },
+            json=body,
             timeout=120,
         )
         if r.status_code == 429 and attempt == 1:
@@ -209,16 +245,13 @@ def ask_groq(prompt):
                 print(f"Groq: лимит в минуту, жду {wait:.0f} с и повторяю")
                 time.sleep(wait + 1)
                 continue
-        if r.status_code in (404, 429, 500, 502, 503):
-            hint = (" (такой модели нет — проверьте название в консоли Groq и задайте GROQ_MODEL)"
-                    if r.status_code == 404 else "")
-            raise QuotaError(f"Groq {GROQ_MODEL}: {r.status_code}{hint} "
-                             f"{r.text.replace(chr(10), ' ')[:500]}")
+        if r.status_code in (404, 413, 429, 500, 502, 503):
+            raise QuotaError(f"Groq {model}: {r.status_code} {r.text.replace(chr(10), ' ')[:500]}")
         if not r.ok:
-            raise RuntimeError(f"Groq: {r.status_code} {r.text[:300]}")
+            raise RuntimeError(f"Groq {model}: {r.status_code} {r.text[:300]}")
         data = r.json()
         last_tokens = int(data.get("usage", {}).get("total_tokens", 0) or 0)
-        return data["choices"][0]["message"]["content"]
+        return data["choices"][0]["message"].get("content") or ""
     raise QuotaError("Groq: не удалось получить ответ")
 
 
