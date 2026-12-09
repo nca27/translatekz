@@ -497,4 +497,69 @@ def make_text(kind, topic):
     if not text:
         return None
     try:  # второй проход: проверка грамматики и естественности
-        fixed_title, fixed = split_title(as
+        fixed_title, fixed = split_title(ask_groq(REVIEW_PROMPT + title + "\n\n" + text, temperature=0.2))
+        pace()
+        if len(fixed) >= 0.7 * len(text) and looks_kazakh(fixed):
+            title, text = fixed_title or title, fixed
+        else:
+            print("Проверка вернула странный ответ — оставляю исходный текст")
+    except QuotaError as e:
+        print(f"Проверка текста пропущена: {str(e)[:200]}")
+    return title, text
+
+
+def run_dialog():
+    data = json.loads(DIALOGS.read_text(encoding="utf-8")) if DIALOGS.exists() else {"items": []}
+    items = data.get("items", [])
+    today = date.today().isoformat()
+
+    if not any(i.get("date") == today for i in items):
+        n = date.today().toordinal()
+        kind, topic = KINDS[n % len(KINDS)], TOPICS[n % len(TOPICS)]
+        print(f"Пишу текст: {kind} — {topic}")
+        try:
+            made = make_text(kind, topic)
+        except QuotaError as e:
+            print(f"Groq недоступен, текст на сегодня не написан: {str(e)[:300]}")
+            made = None
+        if made:
+            title, text = made
+            item = {"id": "d" + today.replace("-", ""), "date": today, "kind": kind, "topic": topic,
+                    "title": title or topic, "text": text, "g": {}}
+            try:
+                for part in chunks(text):
+                    item["g"].update(translate(PROMPT + part))
+                    pace()
+            except QuotaError as e:
+                print(f"Groq недоступен или кончился лимит: {str(e)[:300]}")
+                item["lim"] = True
+            items.insert(0, item)
+            print(f"Текст готов: {item['title']} ({len(text.split())} слов)")
+        else:
+            print("Текст на сегодня не получился — попробую при следующем запуске.")
+
+    items = items[:KEEP_DIALOGS]
+    try:
+        fill_gaps(items)
+    except QuotaError as e:
+        print(f"Groq недоступен при достройке: {str(e)[:300]}")
+    if items:
+        DIALOGS.parent.mkdir(exist_ok=True)
+        DIALOGS.write_text(json.dumps({"updated": today, "items": items}, ensure_ascii=False),
+                           encoding="utf-8")
+
+
+def main():
+    quota, error = False, None
+    try:
+        quota = run_news()
+    except SystemExit as e:  # например, сайт новостей изменился: тексты всё равно пишем
+        error = e
+    if not quota:
+        run_dialog()
+    if error:
+        raise error
+
+
+if __name__ == "__main__":
+    main()
